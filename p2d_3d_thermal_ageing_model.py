@@ -47,6 +47,39 @@ class Grid:
     dt_s: float = 2.0
 
 
+@dataclass
+class AgeingState:
+    """Illustrative stress-driven ageing state; coefficients are unvalidated."""
+    capacity_loss_ah: float = 0.0
+    gas_mol: float = 0.0
+
+
+@dataclass(frozen=True)
+class AgeingParams:
+    sei_rate_ah_per_s: float = 2e-11
+    sei_activation_j_mol: float = 35000.0
+    gas_rate_mol_per_s_v: float = 3e-9
+    gas_overpotential_threshold_v: float = 0.08
+    headspace_m3: float = 2e-7
+
+
+class AgeingModel:
+    """Toy SEI/gas bookkeeping for scenario exploration, not validated life prediction."""
+    def __init__(self, cell: Cell = Cell(), params: AgeingParams = AgeingParams()):
+        self.cell, self.params = cell, params
+        self.state = AgeingState()
+
+    def step(self, current_a: float, overpotential_v: float, temp_k: float, dt_s: float) -> dict[str, float]:
+        p = self.params
+        arrhenius = math.exp(clamp(-p.sei_activation_j_mol / R_GAS * (1 / temp_k - 1 / T_REF_K), -30, 30))
+        self.state.capacity_loss_ah += p.sei_rate_ah_per_s * arrhenius * abs(current_a) * dt_s
+        excess = max(0.0, abs(overpotential_v) - p.gas_overpotential_threshold_v)
+        self.state.gas_mol += p.gas_rate_mol_per_s_v * excess * math.exp(clamp((temp_k - T_REF_K) / 18, -6, 6)) * dt_s
+        pressure_pa = self.state.gas_mol * R_GAS * temp_k / p.headspace_m3
+        return {"capacity_ah": max(0.0, self.cell.capacity_ah - self.state.capacity_loss_ah),
+                "gas_mol": self.state.gas_mol, "pressure_kpa": pressure_pa / 1000}
+
+
 def ocv(soc: float) -> float:
     """Smooth, illustrative OCV map; not digitized cell-specific OCV data."""
     z = clamp(soc, 0.001, 0.999)
@@ -107,6 +140,7 @@ class Thermal3D:
 class BatteryModel:
     def __init__(self, cell: Cell = Cell(), grid: Grid = Grid()):
         self.cell, self.grid = cell, grid
+        self.age = AgeingModel(cell)
 
     def simulate_discharge(self, c_rate: float, ambient_c: float = 23.0, h_w_m2k: float = 10.0) -> list[dict[str, float]]:
         if c_rate <= 0 or self.grid.dt_s <= 0:
@@ -114,12 +148,14 @@ class BatteryModel:
         current = c_rate * self.cell.capacity_ah
         thermal = Thermal3D(self.cell, self.grid, ambient_c, h_w_m2k)
         soc, t, rows = 0.999, 0.0, []
+        usable_capacity = max(0.5, self.cell.capacity_ah - self.age.state.capacity_loss_ah)
         max_steps = math.ceil(1.2 * 3600 / (c_rate * self.grid.dt_s))
         for _ in range(max_steps):
             temp = thermal.mean_k()
             resistance_scale = math.exp(clamp(self.cell.ea_resistance_j_mol / R_GAS * (1 / temp - 1 / T_REF_K), -2, 2))
-            r0 = self.cell.r0_ohm * resistance_scale
-            rp = self.cell.rpol_ohm * resistance_scale
+            fade_fraction = self.age.state.capacity_loss_ah / self.cell.capacity_ah
+            r0 = self.cell.r0_ohm * resistance_scale * (1 + 1.8 * fade_fraction)
+            rp = self.cell.rpol_ohm * resistance_scale * (1 + 2.1 * fade_fraction)
             voltage = ocv(soc) - current * (r0 + rp * (0.25 + 0.75 * (1 - soc)))
             if voltage <= self.cell.cutoff_v:
                 break
@@ -127,11 +163,14 @@ class BatteryModel:
             q_polar = current * current * rp * (0.25 + 0.75 * (1 - soc))
             q_reversible = current * temp * self.cell.entropic_v_k
             heat = max(0.0, q_ohmic + q_polar + q_reversible)
+            ageing = self.age.step(current, current * (r0 + rp), temp, self.grid.dt_s)
             thermal.step(heat, self.grid.dt_s)
-            soc = max(0.0, soc - current * self.grid.dt_s / (3600 * self.cell.capacity_ah))
+            soc = max(0.0, soc - current * self.grid.dt_s / (3600 * usable_capacity))
             t += self.grid.dt_s
             rows.append({"time_s": t, "soc": soc, "current_a": current, "voltage_v": voltage,
-                         "capacity_ah": current * t / 3600, "t_mean_c": thermal.mean_k() - 273.15,
+                         "capacity_ah": current * t / 3600, "capacity_remaining_ah": ageing["capacity_ah"],
+                         "gas_mol": ageing["gas_mol"], "pressure_kpa": ageing["pressure_kpa"],
+                         "t_mean_c": thermal.mean_k() - 273.15,
                          "t_max_c": thermal.max_k() - 273.15, "heat_w": heat, "r_ohm": r0})
             if soc <= 0.0:
                 break
